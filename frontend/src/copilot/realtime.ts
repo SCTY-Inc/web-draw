@@ -32,27 +32,32 @@ const SESSION_INSTRUCTIONS = [
   "Only reply in words without a tool call for pure questions that require no canvas change.",
 ].join(" ");
 
-async function fetchCsrf(): Promise<{ token: string; header: string }> {
-  const r = await fetch("/api/csrf-token", { credentials: "include" });
+async function fetchCsrf(
+  signal: AbortSignal,
+): Promise<{ token: string; header: string }> {
+  const r = await fetch("/api/csrf-token", { credentials: "include", signal });
   return r.json();
 }
 
-async function mintEphemeralSecret(): Promise<{
+async function mintEphemeralSecret(signal: AbortSignal): Promise<{
   client_secret: string;
   model: string;
 }> {
-  const { token, header } = await fetchCsrf();
+  const { token, header } = await fetchCsrf(signal);
+  signal.throwIfAborted();
   const r = await fetch("/api/realtime/session", {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json", [header]: token },
     body: "{}",
+    signal,
   });
   if (!r.ok) throw new Error(`session mint failed: ${r.status}`);
   return r.json();
 }
 
 export class RealtimeCopilot {
+  private session: AbortController | null = null;
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private micTrack: MediaStreamTrack | null = null;
@@ -88,9 +93,12 @@ export class RealtimeCopilot {
 
   async connect(): Promise<void> {
     if (this.state === "connecting" || this.state === "live") return;
+    this.session = new AbortController();
+    const { signal } = this.session;
     this.setState("connecting");
     try {
-      const { client_secret, model } = await mintEphemeralSecret();
+      const { client_secret, model } = await mintEphemeralSecret(signal);
+      signal.throwIfAborted();
 
       const pc = new RTCPeerConnection();
       this.pc = pc;
@@ -99,32 +107,29 @@ export class RealtimeCopilot {
       this.audioEl = document.createElement("audio");
       this.audioEl.autoplay = true;
       pc.ontrack = (e) => {
-        if (this.audioEl) this.audioEl.srcObject = e.streams[0];
+        if (!signal.aborted && this.audioEl)
+          this.audioEl.srcObject = e.streams[0];
       };
 
       // Local mic (push-to-talk starts muted). Non-fatal: if there's no mic, the user
       // denies permission, or the prompt hangs, fall back to text-only mode (recvonly
       // for the model's audio). The timeout guards against getUserMedia never resolving.
       try {
-        const mic = await Promise.race<MediaStream>([
-          navigator.mediaDevices.getUserMedia({ audio: true }),
-          new Promise<MediaStream>((_, rej) =>
-            setTimeout(() => rej(new Error("mic timeout")), 6000),
-          ),
-        ]);
-        this.micTrack = mic.getAudioTracks()[0];
-        this.micTrack.enabled = false;
-        pc.addTrack(this.micTrack, mic);
+        await this.attachMicrophone(pc, signal);
       } catch (micErr) {
+        if (signal.aborted) return;
         console.warn("[copilot] no microphone — text-only mode", micErr);
         this.opts.onEvent?.("no mic: text-only mode");
         pc.addTransceiver("audio", { direction: "recvonly" });
       }
+      signal.throwIfAborted();
 
       // Events / tool-calls.
       const dc = pc.createDataChannel("oai-events");
       this.dc = dc;
-      dc.onopen = () => this.configureSession();
+      dc.onopen = () => {
+        if (!signal.aborted) this.configureSession();
+      };
       // The server can end the session (errors, the 60-minute limit). disconnect()
       // clears this.dc first, so only an unexpected close reaches the log.
       dc.onclose = () => {
@@ -132,9 +137,12 @@ export class RealtimeCopilot {
         this.opts.onEvent?.("Voice disconnected.");
         this.disconnect();
       };
-      dc.onmessage = (e) => this.onServerEvent(JSON.parse(e.data));
+      dc.onmessage = (e) => {
+        if (!signal.aborted) void this.onServerEvent(JSON.parse(e.data));
+      };
 
       const offer = await pc.createOffer();
+      signal.throwIfAborted();
       await pc.setLocalDescription(offer);
 
       const sdpRes = await fetch(
@@ -142,6 +150,7 @@ export class RealtimeCopilot {
         {
           method: "POST",
           body: offer.sdp,
+          signal,
           headers: {
             Authorization: `Bearer ${client_secret}`,
             "Content-Type": "application/sdp",
@@ -150,15 +159,38 @@ export class RealtimeCopilot {
       );
       if (!sdpRes.ok) throw new Error(`SDP exchange failed: ${sdpRes.status}`);
       const answer = { type: "answer" as const, sdp: await sdpRes.text() };
+      signal.throwIfAborted();
       await pc.setRemoteDescription(answer);
+      signal.throwIfAborted();
 
       this.setState("live");
       this.touchIdle();
     } catch (err: any) {
+      if (signal.aborted) return;
       console.error("[copilot] connect failed", err);
       this.setState("error", err?.message || String(err));
       this.disconnect();
     }
+  }
+
+  private async attachMicrophone(pc: RTCPeerConnection, signal: AbortSignal) {
+    const wait = AbortSignal.any([signal, AbortSignal.timeout(6000)]);
+    const attach = navigator.mediaDevices
+      .getUserMedia({ audio: true })
+      .then((mic) => {
+        // The browser can grant access after we stop waiting for permission.
+        if (wait.aborted) {
+          for (const track of mic.getTracks()) track.stop();
+          return;
+        }
+        this.micTrack = mic.getAudioTracks()[0];
+        this.micTrack.enabled = false;
+        pc.addTrack(this.micTrack, mic);
+      });
+    const aborted = new Promise<never>((_, reject) => {
+      wait.addEventListener("abort", () => reject(wait.reason), { once: true });
+    });
+    await Promise.race([attach, aborted]);
   }
 
   private send(obj: unknown) {
@@ -290,6 +322,8 @@ export class RealtimeCopilot {
   }
 
   disconnect() {
+    this.session?.abort();
+    this.session = null;
     const dc = this.dc;
     this.dc = null;
     this.responseActive = false;
